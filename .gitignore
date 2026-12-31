@@ -1,0 +1,3 @@
+target/
+*.gsp-journal
+replica/

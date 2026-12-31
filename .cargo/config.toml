@@ -1,0 +1,4 @@
+# Only used when cross-compiling from Linux; a normal Windows build uses the MSVC target.
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+rustflags = ["-C", "link-args=-static"]
