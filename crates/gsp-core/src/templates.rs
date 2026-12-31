@@ -8,6 +8,22 @@ use crate::project::Project;
 use crate::sewing::EdgeRef;
 use glam::DVec2;
 
+/// Neckband rib: approximate, like every preset. It gives easily along the band and always springs back.
+pub const RIB: FabricPhysics = FabricPhysics {
+    warp: 110.0,
+    weft: 600.0,
+    shear: 45.0,
+    bend_warp: 9.0,
+    bend_weft: 9.0,
+    poisson: 0.35,
+    density: 240.0,
+    thickness: 0.9,
+    damping: 0.4,
+    friction: 0.45,
+    max_stretch: 80.0,
+    yield_stretch: 0.0,
+};
+
 /// Finished garment measurements in millimetres.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TShirt {
@@ -92,7 +108,7 @@ fn rib_fabric(project: &mut Project, like: u32) -> u32 {
     let Some(mut f) = project.fabric(like).cloned() else { return like };
     f.id = project.fresh_id();
     f.name = "Rib knit".into();
-    f.physics = FabricPhysics { warp: 70.0, weft: 260.0, shear: 60.0, bend: 30.0, density: 240.0, thickness: 0.9, max_stretch: 45.0, ..f.physics };
+    f.physics = RIB;
     let id = f.id;
     project.fabrics.push(f);
     id

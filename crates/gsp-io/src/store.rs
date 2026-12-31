@@ -2,12 +2,15 @@
 
 use crate::{Error, Result};
 use glam::Vec3;
-use gsp_core::{Garment, Project};
+use gsp_core::templates::RIB;
+use gsp_core::{Fabric, Garment, Project};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use std::path::Path;
 
-const FORMAT: u32 = 1;
+/// 2: fabrics got separate warp and weft bending and real units (see [`upgrade`]).
+const FORMAT: u32 = 2;
 
 /// An imported image, stored exactly as it was on disk.
 #[derive(Clone, Debug, PartialEq)]
@@ -119,11 +122,16 @@ pub fn load(path: &Path) -> Result<Saved> {
         let rows = q.query_map([], |r| r.get::<_, String>(0))?;
         rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
     }
+    let fabrics = if format < 2 {
+        all::<Value>(&db, "fabric")?.into_iter().map(|f| Ok(serde_json::from_value(upgrade(f))?)).collect::<Result<_>>()?
+    } else {
+        all(&db, "fabric")?
+    };
     let project = Project {
         name: meta("name")?,
         pieces: all(&db, "piece")?,
         seams: all(&db, "seam")?,
-        fabrics: all(&db, "fabric")?,
+        fabrics,
         avatar: serde_json::from_str(&meta("avatar")?)?,
         sim: serde_json::from_str(&meta("sim")?)?,
         next_id: meta("next_id")?.parse().map_err(|_| Error::NotAProject)?,
@@ -139,4 +147,44 @@ pub fn load(path: &Path) -> Result<Saved> {
         })?
         .collect::<std::result::Result<_, _>>()?;
     Ok(Saved { project, assets, drape })
+}
+
+/// The fabrics of format 1: name, then warp, weft, shear, bend, density, thickness, friction, most stretch.
+const OLD: [(&str, [f32; 8]); 11] = [
+    ("Cotton", [900., 800., 120., 12., 150., 0.40, 0.45, 4.]),
+    ("Polyester", [1000., 900., 150., 9., 130., 0.30, 0.30, 5.]),
+    ("Jersey knit", [260., 160., 60., 4., 180., 0.60, 0.45, 18.]),
+    ("Mesh", [300., 220., 50., 4., 110., 0.50, 0.35, 15.]),
+    ("Spandex", [120., 110., 45., 3., 220., 0.60, 0.50, 40.]),
+    ("Denim", [2200., 1800., 500., 45., 400., 0.90, 0.55, 2.]),
+    ("Silk", [700., 650., 40., 1.5, 70., 0.15, 0.20, 4.]),
+    ("Wool", [800., 700., 160., 22., 300., 1.40, 0.55, 6.]),
+    ("Satin", [800., 700., 60., 4., 120., 0.25, 0.18, 4.]),
+    ("Leather", [2600., 2400., 900., 70., 700., 1.20, 0.60, 2.]),
+    ("Rib knit", [70., 260., 60., 30., 240., 0.9, 0.45, 45.]),
+];
+
+/// Format 1 kept stiffness on the old solver's own scale, far below that of real cloth. A fabric gets the new
+/// values of the preset it is named after, times whatever the user had changed. Unknown names count as cotton.
+fn upgrade(mut fabric: Value) -> Value {
+    let name = fabric["name"].as_str().unwrap_or("").to_string();
+    let (known, old) = OLD.iter().find(|o| o.0 == name).unwrap_or(&OLD[0]);
+    let new = if *known == "Rib knit" { RIB } else { Fabric::from_preset(0, known).map(|f| f.physics).unwrap_or_default() };
+    let had = &fabric["physics"];
+    let times = |key: &str, i: usize| had[key].as_f64().map_or(1.0, |v| v as f32 / old[i]);
+    let bend = times("bend", 3);
+    let physics = gsp_core::FabricPhysics {
+        warp: new.warp * times("warp", 0),
+        weft: new.weft * times("weft", 1),
+        shear: new.shear * times("shear", 2),
+        bend_warp: new.bend_warp * bend,
+        bend_weft: new.bend_weft * bend,
+        density: new.density * times("density", 4),
+        thickness: new.thickness * times("thickness", 5),
+        friction: (new.friction * times("friction", 6)).min(1.0),
+        max_stretch: new.max_stretch * times("max_stretch", 7),
+        ..new
+    };
+    fabric["physics"] = serde_json::to_value(physics).unwrap_or_default();
+    fabric
 }

@@ -1,6 +1,6 @@
 //! Runs the solver on its own thread so that the window never waits for physics.
 
-use crate::solver::{FRAME, Solver, Stats};
+use crate::solver::{FRAME, Health, Solver, Stats};
 use glam::Vec3;
 use gsp_core::{Body, Garment, Project, SimSettings};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -23,6 +23,8 @@ pub enum Command {
     Step,
     Settings(SimSettings),
     Grab(Option<(u32, Vec3)>),
+    /// Also report [`Health`], which takes a little time.
+    Inspect(bool),
 }
 
 /// The most recent result.
@@ -32,6 +34,8 @@ pub struct Shared {
     pub pos: Vec<Vec3>,
     pub stats: Stats,
     pub unstable: bool,
+    /// Empty unless asked for.
+    pub health: Vec<Health>,
 }
 
 pub struct Simulation {
@@ -57,7 +61,7 @@ impl Simulation {
 
 fn run(rx: Receiver<Command>, out: Arc<Mutex<Shared>>, wake: impl Fn()) {
     let mut solver: Option<Solver> = None;
-    let (mut running, mut generation) = (false, 0);
+    let (mut running, mut generation, mut inspect) = (false, 0, false);
     let mut due = Instant::now();
     loop {
         let mut once = false;
@@ -87,6 +91,14 @@ fn run(rx: Receiver<Command>, out: Arc<Mutex<Shared>>, wake: impl Fn()) {
                         x.settings = s;
                     }
                 }
+                Command::Inspect(on) => {
+                    inspect = on;
+                    // A paused garment can be inspected too.
+                    if let (Some(x), Ok(mut o)) = (&solver, out.lock()) {
+                        o.health = if on { x.health() } else { vec![] };
+                    }
+                    wake();
+                }
                 Command::Grab(g) => {
                     if let Some(x) = &mut solver {
                         x.grab(g);
@@ -102,6 +114,7 @@ fn run(rx: Receiver<Command>, out: Arc<Mutex<Shared>>, wake: impl Fn()) {
             o.pos.clone_from(&s.pos);
             o.stats = s.stats;
             o.unstable = !ok;
+            o.health = if inspect { s.health() } else { vec![] };
         }
         wake();
         // Never faster than real time.
