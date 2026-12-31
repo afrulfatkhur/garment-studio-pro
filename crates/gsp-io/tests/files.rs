@@ -67,3 +67,31 @@ fn exports_for_outside_validation() {
     s.write_obj(&d.join("shirt.obj")).unwrap();
     std::fs::write(d.join("shirt.glb"), s.glb()).unwrap();
 }
+
+/// Rewrites a saved project the way format 1 stored fabrics, and opens it again.
+#[test]
+fn projects_from_the_first_version_get_real_units() {
+    let (p, _) = shirt();
+    let f = dir("old").join("old.gsp");
+    store::save(&f, &Saved { project: p.clone(), ..Default::default() }).unwrap();
+    let db = rusqlite::Connection::open(&f).unwrap();
+    db.execute("update meta set value = '1' where key = 'format'", []).unwrap();
+    // Untouched presets, one that the user made twice as stiff, and one the user named.
+    let old = |warp: f32| format!(r#"{{"warp":{warp},"weft":1800,"shear":500,"bend":45,"density":400,"thickness":0.9,"friction":0.55,"max_stretch":2}}"#);
+    let set = |name: &str, physics: String| {
+        let n = db
+            .execute("update fabric set body = json_set(body, '$.physics', json(?1)) where json_extract(body, '$.name') = ?2", [physics.as_str(), name])
+            .unwrap();
+        assert_eq!(n, 1, "{name}");
+    };
+    set("Denim", old(2200.0));
+    let denim = |p: &Project| p.fabrics.iter().find(|f| f.name == "Denim").unwrap().physics;
+    assert_eq!(denim(&store::load(&f).unwrap().project).warp, denim(&p).warp);
+    assert_eq!(denim(&store::load(&f).unwrap().project).bend_warp, denim(&p).bend_warp);
+    db.execute("update fabric set body = json_set(body, '$.physics.warp', 4400) where json_extract(body, '$.name') = 'Denim'", []).unwrap();
+    assert_eq!(denim(&store::load(&f).unwrap().project).warp, denim(&p).warp * 2.0);
+    db.execute("update fabric set body = json_set(body, '$.name', 'Kain A') where json_extract(body, '$.name') = 'Denim'", []).unwrap();
+    let named = store::load(&f).unwrap().project;
+    let q = named.fabrics.iter().find(|f| f.name == "Kain A").unwrap().physics;
+    assert!(q.warp > 10000.0 && q.bend_warp > 20.0, "{q:?}");
+}

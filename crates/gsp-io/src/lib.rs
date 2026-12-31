@@ -1,5 +1,6 @@
 //! Files: the `.gsp` project, pattern exchange (SVG, PDF, DXF) and mesh export (OBJ, GLB).
 
+pub mod dxf;
 pub mod mesh3d;
 pub mod pattern2d;
 pub mod store;
@@ -16,6 +17,8 @@ pub enum Error {
     Data(#[from] serde_json::Error),
     #[error("SVG: {0}")]
     Svg(#[from] usvg::Error),
+    #[error("{0}")]
+    Dxf(&'static str),
     #[error("This file is not a Garment Studio Pro project")]
     NotAProject,
     #[error("This project was made by a newer version (format {0})")]
