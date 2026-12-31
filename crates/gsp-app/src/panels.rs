@@ -24,6 +24,12 @@ fn mm(v: &mut f64) -> DragValue<'_> {
     DragValue::new(v).suffix(" mm").speed(0.5).max_decimals(2)
 }
 
+/// For numbers that span several powers of ten: dragging changes them by a share of their size.
+fn wide<'a>(v: &'a mut f32, lo: f32, hi: f32, unit: &str) -> DragValue<'a> {
+    let speed = (*v * 0.01).max(0.01);
+    DragValue::new(v).range(lo..=hi).suffix(unit).speed(speed).max_decimals(1)
+}
+
 fn section(ui: &mut Ui, name: &str, open: bool, add: impl FnOnce(&mut Ui)) {
     CollapsingHeader::new(RichText::new(name).strong()).default_open(open).show(ui, add);
     ui.add_space(2.0);
@@ -87,6 +93,9 @@ impl App {
                 _ => self.piece_props(ui),
             }
             ui.add_space(6.0);
+            if self.inspect.mode.measures() {
+                section(ui, "Strain and seams", true, |ui| self.inspect_props(ui));
+            }
             self.fabric_props(ui);
             section(ui, "Simulation", true, |ui| self.sim_props(ui));
             section(ui, "Mannequin", false, |ui| self.avatar_props(ui));
@@ -330,15 +339,25 @@ impl App {
             let q = &mut f.physics;
             grid(ui, "physics", |ui| {
                 let s = |v, lo: f32, hi: f32, unit: &'static str| DragValue::new(v).range(lo..=hi).suffix(unit).speed((hi - lo) / 400.0).max_decimals(2);
-                row(ui, "Stretch, length", |ui| ui.add(s(&mut q.warp, 20.0, 5000.0, " N/m")));
-                row(ui, "Stretch, width", |ui| ui.add(s(&mut q.weft, 20.0, 5000.0, " N/m")));
-                row(ui, "Shear", |ui| ui.add(s(&mut q.shear, 5.0, 2000.0, " N/m")));
-                row(ui, "Bend", |ui| ui.add(s(&mut q.bend, 0.0, 100.0, "")));
+                row(ui, "Warp stiffness", |ui| ui.add(wide(&mut q.warp, 50.0, 60000.0, " N/m")).on_hover_text("Resistance to stretching along the grain"));
+                row(ui, "Weft stiffness", |ui| ui.add(wide(&mut q.weft, 50.0, 60000.0, " N/m")).on_hover_text("Resistance to stretching across the grain"));
+                row(ui, "Shear stiffness", |ui| ui.add(wide(&mut q.shear, 5.0, 20000.0, " N/m")).on_hover_text("Resistance to leaning on the bias"));
+                row(ui, "Bending, warp", |ui| ui.add(wide(&mut q.bend_warp, 0.1, 2000.0, " µN·m")));
+                row(ui, "Bending, weft", |ui| ui.add(wide(&mut q.bend_weft, 0.1, 2000.0, " µN·m")));
+                row(ui, "Narrowing", |ui| ui.add(s(&mut q.poisson, 0.0, 0.49, "")))
+                    .on_hover_text("Poisson ratio: how much a pull one way narrows the other way");
                 row(ui, "Weight", |ui| ui.add(s(&mut q.density, 20.0, 1200.0, " g/m²")));
                 row(ui, "Thickness", |ui| ui.add(s(&mut q.thickness, 0.05, 6.0, " mm")));
+                row(ui, "Damping", |ui| ui.add(s(&mut q.damping, 0.0, 1.0, "")));
                 row(ui, "Friction", |ui| ui.add(s(&mut q.friction, 0.0, 1.0, "")));
-                row(ui, "Most stretch", |ui| ui.add(s(&mut q.max_stretch, 0.5, 80.0, "%")));
+                row(ui, "Elastic limit", |ui| {
+                    ui.add(s(&mut q.max_stretch, 0.5, 150.0, "%")).on_hover_text("Beyond this the yarns are straight and the cloth resists much harder")
+                });
+                row(ui, "Stays stretched", |ui| {
+                    ui.add(s(&mut q.yield_stretch, 0.0, 200.0, "%")).on_hover_text("Stretch beyond this is partly permanent. 0 means never.")
+                });
             });
+            ui.weak("Presets are typical values, not laboratory measurements.");
         });
         for (wanted, normal) in [(load_texture, false), (load_normal, true)] {
             if wanted
@@ -358,7 +377,7 @@ impl App {
         let s = &mut self.doc.sim;
         ui.horizontal(|ui| {
             for (name, spacing, sub, tip) in
-                [("Draft", 22.0, 14, "Fast, for fitting"), ("Normal", 14.0, 20, "Balanced"), ("Fine", 9.0, 30, "Slower, finer folds")]
+                [("Draft", 22.0, 14, "Fast, for fitting"), ("Normal", 14.0, 20, "Balanced"), ("Fine", 9.0, 20, "Slower, finer folds")]
             {
                 let on = s.spacing == spacing && s.substeps == sub;
                 if ui.selectable_label(on, name).on_hover_text(tip).clicked() {

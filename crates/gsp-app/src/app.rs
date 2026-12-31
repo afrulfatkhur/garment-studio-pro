@@ -1,6 +1,7 @@
 //! Application state, commands and the main window.
 
 use crate::canvas::Canvas;
+use crate::inspect::Inspect;
 use crate::prefs::{Prefs, autosave_path};
 use crate::render::Renderer;
 use crate::theme::{self, Icon, icon_button, palette};
@@ -9,7 +10,7 @@ use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, RichText, Ui, vec2};
 use glam::Vec3;
 use gsp_core::templates::{TShirt, tshirt};
 use gsp_core::{Avatar, Body, Garment, Project, SimSettings};
-use gsp_io::{Asset, Drape, Saved, pattern2d, store};
+use gsp_io::{Asset, Drape, Saved, dxf, pattern2d, store};
 use gsp_sim::{Command, Load, Simulation, Stats};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -79,6 +80,19 @@ enum Export {
     Png,
 }
 
+/// A pattern file waiting for the user's choices.
+enum Import {
+    Dxf {
+        name: String,
+        drawing: dxf::Drawing,
+        unit: dxf::Unit,
+    },
+    /// CLO's own project files, which only CLO can open.
+    Clo {
+        name: String,
+    },
+}
+
 pub struct App {
     pub doc: Project,
     pub assets: Vec<Asset>,
@@ -118,6 +132,7 @@ pub struct App {
     pub renderer: Renderer,
     pub camera: Camera,
     pub shown: Shown,
+    pub inspect: Inspect,
     pub cloth_dirty: bool,
     pub body_dirty: bool,
     pub looks_dirty: bool,
@@ -128,6 +143,7 @@ pub struct App {
     note: Option<(String, Instant)>,
     home: bool,
     shirt: Option<TShirt>,
+    import: Option<Import>,
     ask: Option<Next>,
     recover: bool,
     quitting: bool,
@@ -174,6 +190,7 @@ impl App {
             renderer: Renderer::new(rs),
             camera: Camera::default(),
             shown: Shown::default(),
+            inspect: Inspect::default(),
             cloth_dirty: true,
             body_dirty: true,
             looks_dirty: true,
@@ -182,12 +199,13 @@ impl App {
             note: None,
             home: true,
             shirt: None,
+            import: None,
             ask: None,
             recover: autosave_path().exists(),
             quitting: false,
         };
         if let Some(p) = open {
-            app.open(&p);
+            if is_clo(&p) || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxf")) { app.read_cad(&p) } else { app.open(&p) }
         }
         Ok(app)
     }
@@ -327,15 +345,126 @@ impl App {
         match read {
             Ok(pieces) => {
                 let n = pieces.len();
-                for mut p in pieces {
-                    p.id = self.doc.fresh_id();
-                    self.doc.pieces.push(p);
-                }
-                self.canvas.fit = true;
-                self.home = false;
+                self.add_pieces(pieces);
                 self.say(format!("Imported {n} piece{} from {}", if n == 1 { "" } else { "s" }, file_name(&path)));
             }
             Err(e) => self.say(format!("Could not import {}: {e}", file_name(&path))),
+        }
+    }
+
+    fn import_cad(&mut self) {
+        let d = rfd::FileDialog::new().add_filter("DXF pattern or CLO project", &["dxf", "zprj", "zpac", "pac"]);
+        if let Some(p) = d.pick_file() {
+            self.read_cad(&p);
+        }
+    }
+
+    fn read_cad(&mut self, path: &Path) {
+        let name = file_name(path);
+        if is_clo(path) {
+            self.import = Some(Import::Clo { name });
+            return;
+        }
+        match std::fs::read(path).map_err(gsp_io::Error::from).and_then(|b| dxf::read(&b)) {
+            Ok(drawing) => {
+                let unit = drawing.stated.unwrap_or(dxf::Unit::Millimetre);
+                self.import = Some(Import::Dxf { name, drawing, unit });
+            }
+            Err(e) => self.say(format!("Could not import {name}: {e}")),
+        }
+    }
+
+    fn add_pieces(&mut self, pieces: Vec<gsp_core::Piece>) {
+        // Beside what is already there, not on top of it.
+        let right = self.doc.pieces.iter().map(|p| p.pos.x + p.bounds().1.x).fold(f64::MIN, f64::max);
+        let left = pieces.iter().map(|p| p.pos.x).fold(f64::MAX, f64::min);
+        let shift = if self.doc.pieces.is_empty() { 0.0 } else { right + 60.0 - left };
+        for mut p in pieces {
+            p.id = self.doc.fresh_id();
+            p.pos.x += shift;
+            self.doc.pieces.push(p);
+        }
+        self.canvas.fit = true;
+        self.home = false;
+    }
+
+    /// Drawn while a pattern file waits for a decision. Returns what is left to decide.
+    fn import_dialog(&mut self, ctx: &egui::Context, job: Import) -> Option<Import> {
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(20);
+        let accent = |t: &str| egui::Button::new(RichText::new(t).color(egui::Color32::WHITE)).fill(palette(false).accent);
+        match job {
+            Import::Clo { name } => {
+                let r = egui::Modal::new(egui::Id::unique("clo")).frame(frame).show(ctx, |ui| {
+                    ui.set_width(430.0);
+                    ui.heading("Export this project from CLO first");
+                    ui.label(format!("{name} is CLO3D's own closed format. Only CLO3D can open it, but it can pass the pattern on as DXF:"));
+                    ui.add_space(6.0);
+                    ui.label("1.  Open the project in CLO3D.");
+                    ui.label("2.  Choose File > Export > DXF.");
+                    ui.label("3.  Pick AAMA or ASTM as the format.");
+                    ui.label("4.  Import the .dxf file here.");
+                    ui.add_space(6.0);
+                    ui.weak("Pieces, sewing lines, notches, grainlines and inside lines come across. DXF has no room for seams, fabrics or the avatar, so sew the pieces again here.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| (ui.add(accent("Choose a DXF file…")).clicked(), ui.button("Close").clicked())).inner
+                });
+                let close = r.should_close();
+                if r.inner.0 {
+                    self.import_cad();
+                    return self.import.take();
+                }
+                (!r.inner.1 && !close).then_some(Import::Clo { name })
+            }
+            Import::Dxf { name, drawing, mut unit } => {
+                let found = drawing.pieces(unit);
+                let r = egui::Modal::new(egui::Id::unique("dxf")).frame(frame).show(ctx, |ui| {
+                    ui.set_width(400.0);
+                    ui.heading("Import pattern");
+                    ui.weak(&name);
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Units in the file");
+                        for u in dxf::Unit::ALL {
+                            ui.selectable_value(&mut unit, u, u.name());
+                        }
+                    });
+                    let sure = if drawing.stated == Some(unit) { "This is what the file says." } else { "The file does not say this. Check the sizes below." };
+                    ui.weak(sure);
+                    ui.add_space(6.0);
+                    match &found {
+                        Ok(i) => {
+                            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                egui::Grid::new("found").num_columns(2).spacing([24.0, 4.0]).striped(true).show(ui, |ui| {
+                                    for p in &i.pieces {
+                                        let (lo, hi) = p.bounds();
+                                        ui.label(&p.name);
+                                        ui.label(format!("{:.1} x {:.1} cm", (hi.x - lo.x) / 10.0, (hi.y - lo.y) / 10.0));
+                                        ui.end_row();
+                                    }
+                                });
+                            });
+                            for n in &i.notes {
+                                ui.label(n);
+                            }
+                        }
+                        Err(e) => {
+                            ui.label(e.to_string());
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| (ui.add_enabled(found.is_ok(), accent("Import")).clicked(), ui.button("Cancel").clicked())).inner
+                });
+                let close = r.should_close();
+                if r.inner.0
+                    && let Ok(i) = found
+                {
+                    let n = i.pieces.len();
+                    self.add_pieces(i.pieces);
+                    self.say(format!("Imported {n} piece{} from {name}. Place them on the mannequin, then sew.", if n == 1 { "" } else { "s" }));
+                    return None;
+                }
+                (!r.inner.1 && !close).then_some(Import::Dxf { name, drawing, unit })
+            }
         }
     }
 
@@ -474,6 +603,7 @@ impl App {
 
     fn load_solver(&mut self) {
         self.generation += 1;
+        self.inspect.health.clear();
         self.stats = Stats { particles: self.garment.len(), ..Default::default() };
         self.sent = self.doc.sim;
         self.cloth_dirty = true;
@@ -556,7 +686,7 @@ impl App {
             });
             self.body_job = Some(rx);
         }
-        if self.running
+        if (self.running || self.inspect.mode == crate::inspect::Mode::Constraints)
             && let Ok(mut s) = self.sim.shared.lock()
             && s.generation == self.generation
             && s.pos.len() == self.pos.len()
@@ -565,6 +695,10 @@ impl App {
                 s.unstable = false;
                 self.running = false;
                 self.note = Some(("Simulation stopped: the cloth became unstable. Check the seams, or raise the substeps.".into(), Instant::now()));
+            }
+            if s.health != self.inspect.health {
+                self.inspect.health.clone_from(&s.health);
+                self.cloth_dirty = true;
             }
             if s.stats != self.stats {
                 self.pos.clone_from(&s.pos);
@@ -596,7 +730,7 @@ impl App {
     // ---- window ----
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.ask.is_some() || self.shirt.is_some() || self.recover {
+        if self.ask.is_some() || self.shirt.is_some() || self.import.is_some() || self.recover {
             return;
         }
         let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
@@ -680,9 +814,14 @@ impl App {
                     self.save_as();
                 }
                 ui.separator();
-                if ui.button("Import SVG pattern…").clicked() {
-                    self.import_svg();
-                }
+                ui.menu_button("Import pattern", |ui| {
+                    if ui.button("DXF from CLO3D or another CAD…").on_hover_text("AAMA, ASTM or plain DXF").clicked() {
+                        self.import_cad();
+                    }
+                    if ui.button("SVG…").clicked() {
+                        self.import_svg();
+                    }
+                });
                 ui.menu_button("Export", |ui| {
                     ui.weak("Pattern, true size");
                     for (n, k) in [("SVG…", Export::Svg), ("PDF…", Export::Pdf), ("DXF…", Export::Dxf)] {
@@ -824,8 +963,8 @@ impl App {
                 if self.draped && self.stats.time > 0.0 {
                     let s = &self.stats;
                     ui.weak(format!("{} particles   {:.0} ms per frame   seams within {:.1} mm", s.particles, s.frame_ms, s.seam_gap)).on_hover_text(format!(
-                        "Stretch (99th percentile) {:.1}%\nDeepest contact {:.2} mm\nMean speed {:.0} mm/s",
-                        s.stretch, s.depth, s.speed
+                        "Main fabric: 95 % stretched under {:.1}%, {:.1}% of it beyond its limit\nSolver error {:.1}% strain\nMean seam gap {:.2} mm\nDeepest contact {:.2} mm\nMean speed {:.0} mm/s",
+                        s.stretch, s.over, s.error, s.seam_mean, s.depth, s.speed
                     ));
                 }
             });
@@ -849,6 +988,9 @@ impl App {
             }
             if ui.add(egui::Button::new("Open a project…").min_size(size)).clicked() {
                 self.request(Next::OpenDialog);
+            }
+            if ui.add(egui::Button::new("Import a CLO3D or DXF pattern…").min_size(size)).clicked() {
+                self.import_cad();
             }
             ui.add_space(22.0);
             if !self.prefs.recent.is_empty() {
@@ -913,6 +1055,10 @@ impl App {
             }
             return;
         }
+        if let Some(job) = self.import.take() {
+            self.import = self.import_dialog(ctx, job);
+            return;
+        }
         if let Some(mut t) = self.shirt {
             let r = egui::Modal::new(egui::Id::unique("shirt")).frame(frame).show(ctx, |ui| {
                 ui.set_width(340.0);
@@ -952,6 +1098,11 @@ impl App {
             }
         }
     }
+}
+
+/// Project files of CLO3D and Marvelous Designer.
+fn is_clo(p: &Path) -> bool {
+    p.extension().is_some_and(|e| ["zprj", "zpac", "pac"].iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 pub fn file_name(p: &Path) -> String {

@@ -23,6 +23,7 @@ struct VIn {
     @location(1) normal: vec3f,
     @location(2) uv: vec2f,       // pattern millimetres
     @location(3) glow: f32,       // selection highlight
+    @location(4) tint: vec4f,     // measured colour, used where w = 1
 };
 struct VOut {
     @builtin(position) clip: vec4f,
@@ -30,10 +31,11 @@ struct VOut {
     @location(1) normal: vec3f,
     @location(2) uv: vec2f,
     @location(3) glow: f32,
+    @location(4) tint: vec4f,
 };
 
 @vertex fn vs(v: VIn) -> VOut {
-    return VOut(scene.view_proj * vec4f(v.pos, 1.0), v.pos, v.normal, v.uv, v.glow);
+    return VOut(scene.view_proj * vec4f(v.pos, 1.0), v.pos, v.normal, v.uv, v.glow, v.tint);
 }
 @vertex fn vs_shadow(v: VIn) -> @builtin(position) vec4f {
     return scene.light_proj * vec4f(v.pos, 1.0);
@@ -176,7 +178,9 @@ fn film(c: vec3f) -> vec3f {
     let alpha = mat.color.a * (1.0 - w.hole * 0.85 * near);
     var c = light_surface(Surface(n, albedo, alpha), v.world, geo, mat.params.x, mat.params.y, mat.params.z);
     c = mix(c, vec3f(0.10, 0.36, 0.95), v.glow * (0.18 + 0.5 * pow(1.0 - abs(dot(geo, normalize(scene.eye.xyz - v.world * scene.eye.w))), 2.0)));
-    return vec4f(film(c), alpha);
+    // Measured colours keep their hue so that they match the key; only a little shading shows the shape.
+    let shade = 0.78 + 0.22 * abs(dot(geo, normalize(scene.eye.xyz - v.world * scene.eye.w)));
+    return mix(vec4f(film(c), alpha), vec4f(v.tint.rgb * shade, 1.0), step(0.5, v.tint.w));
 }
 
 @fragment fn fs_body(v: VOut) -> @location(0) vec4f {

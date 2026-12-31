@@ -3,6 +3,7 @@
 
 mod app;
 mod canvas;
+mod inspect;
 mod panels;
 mod prefs;
 mod render;

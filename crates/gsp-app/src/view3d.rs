@@ -2,6 +2,7 @@
 
 use crate::app::{App, Sel};
 use crate::canvas::seam_color;
+use crate::inspect::Mode;
 use crate::render::{LineVertex, Vertex, View};
 use crate::theme::{caption, palette};
 use eframe::egui::{self, Align2, PointerButton, Rect, Sense, Ui, vec2};
@@ -86,7 +87,7 @@ pub fn cloth_vertices(g: &Garment, pos: &[Vec3], glow: impl Fn(u32) -> bool) -> 
         let (base, first, from) = (g.start[mi] as usize, v.len() as u32, idx.len() as u32);
         let glow = if glow(m.piece) { 1.0 } else { 0.0 };
         for (i, uv) in m.uv.iter().enumerate() {
-            v.push(Vertex { pos: pos[base + i].to_array(), normal: normals[base + i].to_array(), uv: uv.as_vec2().to_array(), glow });
+            v.push(Vertex { pos: pos[base + i].to_array(), normal: normals[base + i].to_array(), uv: uv.as_vec2().to_array(), glow, ..Default::default() });
         }
         // Rim edges stay straight, or the two sides of a seam would bulge apart.
         let mut rim: HashSet<(u32, u32)> = HashSet::new();
@@ -104,7 +105,13 @@ pub fn cloth_vertices(g: &Garment, pos: &[Vec3], glow: impl Fn(u32) -> bool) -> 
                     let round = if rim.contains(&(a.min(b), a.max(b))) { 0.0 } else { 0.75 };
                     let bulge = (na * (pa - mid).dot(na) + nb * (pb - mid).dot(nb)) * 0.5;
                     let uv = ((m.uv[a as usize] + m.uv[b as usize]) * 0.5).as_vec2();
-                    v.push(Vertex { pos: (mid + bulge * round).to_array(), normal: (na + nb).normalize_or(na).to_array(), uv: uv.to_array(), glow });
+                    v.push(Vertex {
+                        pos: (mid + bulge * round).to_array(),
+                        normal: (na + nb).normalize_or(na).to_array(),
+                        uv: uv.to_array(),
+                        glow,
+                        ..Default::default()
+                    });
                     v.len() as u32 - 1
                 })
             });
@@ -132,7 +139,7 @@ impl App {
             ambient: self.shown.ambient,
             background: palette(self.prefs.dark).sky,
             show_body: self.shown.body,
-            show_cloth: self.shown.cloth,
+            show_cloth: self.shown.cloth && self.inspect.mode != Mode::Wireframe,
             show_floor: self.shown.floor && self.camera.pitch > 0.0,
         }
     }
@@ -158,7 +165,7 @@ impl App {
             return;
         }
         let picked = self.sel.piece();
-        let (v, i, ranges) = cloth_vertices(&g, &self.pos, |p| Some(p) == picked);
+        let (v, i, ranges) = if self.inspect.mode.measures() { self.measured_vertices(&g) } else { cloth_vertices(&g, &self.pos, |p| Some(p) == picked) };
         let fabric = |p: u32| self.doc.piece(p).map_or(0, |p| p.fabric);
         let draws = g.meshes.iter().zip(ranges).map(|(m, r)| (fabric(m.piece), r)).collect();
         self.renderer.set_cloth(&v, &i, draws);
@@ -188,7 +195,7 @@ impl App {
         let ink = if dark { [1.0, 1.0, 1.0, 0.35] } else { [0.05, 0.08, 0.12, 0.40] };
         for (i, m) in g.meshes.iter().enumerate() {
             let p = &self.pos[g.range(i)];
-            if self.shown.wire {
+            if self.shown.wire || self.inspect.mode == Mode::Wireframe {
                 for t in &m.tris {
                     for k in 0..3 {
                         let (a, b) = (t[k], t[(k + 1) % 3]);
@@ -213,18 +220,22 @@ impl App {
                 line(self.pos[s.v as usize], self.pos[s.a as usize].lerp(self.pos[s.b as usize], s.w), [c[0], c[1], c[2], 0.55]);
             }
         }
+        if self.draped && self.inspect.mode == Mode::Constraints {
+            self.seam_lines(g, &mut out);
+        }
         out
     }
 
-    /// Nearest cloth triangle under a ray: (distance, piece, closest particle).
-    fn pick3d(&self, o: Vec3, d: Vec3) -> Option<(f32, u32, u32)> {
+    /// Nearest cloth triangle under a ray: (distance, piece, closest particle, mesh and triangle).
+    fn pick3d(&self, o: Vec3, d: Vec3) -> Option<(f32, u32, u32, [usize; 2])> {
         if self.pos.len() != self.garment.len() || !self.shown.cloth {
             return None;
         }
-        let mut best: Option<(f32, u32, u32)> = None;
+        let mut best: Option<(f32, u32, u32, [usize; 2])> = None;
         for (i, m) in self.garment.meshes.iter().enumerate() {
             let base = self.garment.start[i];
-            for t in &m.tris {
+            for (k, t) in m.tris.iter().enumerate() {
+                let at_tri = [i, k];
                 let v = t.map(|k| self.pos[(k + base) as usize]);
                 let (e1, e2) = (v[1] - v[0], v[2] - v[0]);
                 let h = d.cross(e2);
@@ -240,7 +251,7 @@ impl App {
                 if u >= 0.0 && w >= 0.0 && u + w <= 1.0 && dist > 0.0 && best.is_none_or(|b| dist < b.0) {
                     let at = o + d * dist;
                     let k = (0..3).min_by(|a, b| v[*a].distance_squared(at).total_cmp(&v[*b].distance_squared(at))).unwrap_or(0);
-                    best = Some((dist, m.piece, base + t[k]));
+                    best = Some((dist, m.piece, base + t[k], at_tri));
                 }
             }
         }
@@ -261,7 +272,7 @@ impl App {
             && let Some((x, y)) = ui.input(|i| i.pointer.press_origin()).map(ndc)
         {
             let (o, d) = self.camera.ray(aspect, x, y);
-            self.held = self.pick3d(o, d).map(|(_, _, v)| (v, self.pos[v as usize]));
+            self.held = self.pick3d(o, d).map(|(_, _, v, _)| (v, self.pos[v as usize]));
         }
         if let Some((v, start)) = self.held {
             if resp.dragged()
@@ -291,7 +302,7 @@ impl App {
             && let Some((x, y)) = resp.interact_pointer_pos().map(ndc)
         {
             let (o, d) = self.camera.ray(aspect, x, y);
-            self.sel = self.pick3d(o, d).map_or(Sel::None, |(_, p, _)| Sel::Piece(p));
+            self.sel = self.pick3d(o, d).map_or(Sel::None, |(_, p, ..)| Sel::Piece(p));
             self.cloth_dirty = true;
         }
 
@@ -302,8 +313,21 @@ impl App {
         ui.painter().image(id, rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
 
         let hint = if self.running { "Drag cloth to pull it. Drag beside it to orbit." } else { "Drag to orbit, Shift-drag to pan, scroll to zoom." };
-        caption(ui, rect.left_bottom() + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, hint);
+        // The colour key needs the room.
+        if !self.inspect.mode.measures() {
+            caption(ui, rect.left_bottom() + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, hint);
+        }
         self.view_buttons(ui, rect);
+        self.inspect_bar(ui, rect);
+        if self.inspect.mode.measures()
+            && self.held.is_none()
+            && let Some((x, y)) = resp.hover_pos().map(ndc)
+        {
+            let (o, d) = self.camera.ray(aspect, x, y);
+            if let Some(text) = self.pick3d(o, d).and_then(|(.., [m, t])| self.reading(m, t)) {
+                resp.on_hover_text_at_pointer(text);
+            }
+        }
     }
 
     fn view_buttons(&mut self, ui: &mut Ui, rect: Rect) {
