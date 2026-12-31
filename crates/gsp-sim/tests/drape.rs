@@ -35,8 +35,7 @@ fn tshirt_hangs_from_the_shoulders() {
         let (_, g, body, s) = drape(sex, "Jersey knit", 18.0, 8.0);
         check("jersey", &s.stats);
         assert!(s.stats.speed < 60.0, "still moving at {} mm/s", s.stats.speed);
-        // The rib neckband is stretched on by 19% by design, and makes up more than 1% of the edges.
-        assert!(s.stats.stretch < 20.0, "stretched {}%", s.stats.stretch);
+        assert!(s.stats.stretch < 4.0, "stretched {}%", s.stats.stretch);
         // The hem must hang level around the hips and the neckline stay on the shoulders.
         let front = &s.pos[g.range(0)];
         let hem = front.iter().map(|p| p.y).fold(9.0, f32::min);
